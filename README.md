@@ -82,6 +82,37 @@ python3 -m proofdesk test
 
 托管模式还有一个断联队列测试：站方已经封存的件留在 `editor_station/outbox`；若撤回先被泵入书库，之后再泵入该件，书库会以 `locally_revoked` 拒绝，不会落稿。
 
+## 外部复核台：怎样证明一条校录真的落稿过
+
+正式正文的保管处（书库）与外部复核台分属两岗：复核台**不读书库的状态文件**，只消费自己收发柜抽屉里的签名信封，并独立保管三样东西——已接收的检查点、作者签发的授权章节范围、留档期限。
+
+```bash
+python3 -m proofdesk review-demo --state /tmp/proofdesk-review --fresh
+```
+
+- **书库就出证**：每一次实际采纳、拒绝或挂起，书库当场签发一条 `collation_evidence`（操作者、所代表作者、委托链、章节版本前后关系、结论），逐条哈希链接。落稿证据带前后正文摘要与改字；**待合并证据只带拟改文字的摘要**，未公开正文不出书库。
+- **每天一次同步机会**：`offer-sync <day>` 把自上次以来签发的证据逐条作为可独立核验的局部证明发出，并附一个累积检查点；同一天重复提供会被拒绝。早班已送出的托管受理凭条（`hosted_receipt`）只是受理，复核台只认书库证据里的生效结论。
+- **复核台自证**：基线正文落在自己的工作树 `review-tree/baseline/`（原版基线不动），逐条证据重放改字并核对前后摘要；重启后随时重新验签。
+- **真实复核入口**：
+
+```bash
+python3 -m proofdesk review view --state /tmp/proofdesk-review       # 查看：已采纳/待合并/已拒绝 + 回执对照
+python3 -m proofdesk review missing --state /tmp/proofdesk-review    # 报告缺项：覆盖欠缺与延迟判断
+python3 -m proofdesk review history --state /tmp/proofdesk-review    # 回查历史：签名现验
+python3 -m proofdesk review history --state /tmp/proofdesk-review --reopen rev-0001   # 旧版本重开核查
+python3 -m proofdesk review sync --state /tmp/proofdesk-review       # 收取书库新提供的同步
+```
+
+演示覆盖两条反例：上游只是把同样的文字挂起（`merge-001` 仍待合并，拟改文字不予输出，结论为延迟判断而非落稿）；真实采纳不变但作者把复核范围收窄到相邻章 `ch2` 后，`ch1` 的已落结论随即从视图中撤出、正文不再输出。隔日作者裁决后，`ch2` 的生效判断随第二天同步到达；验旧版本重开时，先前收到的证据与检查点仍可核查，暂缺材料不会被宣称为实际落稿。
+
+两项随件短测（跨重启署名、旧底本待合并）同样走复核证据路径：
+
+```bash
+python3 baseline_checks/actor.py     # 跨重启后证据签名与真实经办人仍可核
+python3 baseline_checks/pending.py   # 旧底本待合并：复核台报延迟判断，不输出拟改文字
+```
+
+
 ## 本地可信收发柜
 
 `TrustedCabinet` 是题目中“本地可信收发柜”的文件化表示：
@@ -98,7 +129,9 @@ python3 -m proofdesk test
       inbox/
     library/
       inbox/ taken/
-  library.json             # 书册正文、实际修订号、待合并件、本地授权/撤回册
+  library.json             # 书册正文、实际修订号、待合并件、本地授权/撤回册、已签发证据与检查点
+  review-desk.json         # 复核台独立档案：已收证据/检查点、授权章节范围、留档期限
+  review-tree/             # 复核台工作树；baseline/ 子目录保留原版基线
   audit.jsonl              # 所有关键动作
   delivery-choices.json    # 作者选择的交割方式及边界确认
 ```
@@ -108,9 +141,11 @@ python3 -m proofdesk test
 ## 代码地图
 
 - `proofdesk/environment.py`：三个人、两章初始正文和组件装配。
-- `proofdesk/actors.py`：`AuthorDesk`、`EditorStation`、`ProofTerminal`、授权/凭据构造。
+- `proofdesk/actors.py`：`AuthorDesk`、`EditorStation`、`ProofTerminal`、授权/凭据构造与复核授权签发。
 - `proofdesk/cabinet.py` / `trust.py`：本地可信收发柜与签名。
 - `proofdesk/authz.py`：委托链、两种独立授权事实、有效期/章节收窄、托管回执和本地撤回边界校验。
-- `proofdesk/library.py`：按实际修订号落稿、锁、过期底本判定、待合并队列、重启持久化和作者报告。
-- `proofdesk/scenario.py`：完整主故事和所有断联次序。
-- `tests/test_proofdesk.py`：对应上述要求的 10 个回归测试。
+- `proofdesk/library.py`：按实际修订号落稿、锁、过期底本判定、待合并队列、重启持久化、作者报告、证据签发与每日同步提供。
+- `proofdesk/evidence.py`：可验校录证据与检查点的构造、摘要与哈希链。
+- `proofdesk/reviewdesk.py`：外部复核台——独立档案、工作树基线重放、查看/缺项/历史三个复核入口。
+- `proofdesk/scenario.py`：完整主故事、所有断联次序和跨两日同步的复核故事。
+- `tests/test_proofdesk.py`：对应上述要求的 17 个回归测试。

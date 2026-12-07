@@ -338,6 +338,36 @@ class AuthorDesk:
         )
         return revocation
 
+    def grant_review(
+        self,
+        *,
+        reviewer_id: str = "review_desk",
+        book_id: str,
+        chapter_ids: list[str],
+        retention_days: int = 30,
+        note: str = "",
+        version: int = 1,
+        supersedes: str | None = None,
+    ) -> dict[str, Any]:
+        """Grant the external review desk a scoped, time-boxed review brief."""
+        doc = {
+            "kind": "review_grant",
+            "id": new_id("grant"),
+            "version": version,
+            "supersedes": supersedes,
+            "issuer": self.person.id,
+            "issuer_name": self.person.name,
+            "reviewer_id": reviewer_id,
+            "book_id": book_id,
+            "chapter_ids": chapter_ids,
+            "retention_until": iso_after(retention_days * 24 * 60),
+            "issued_at": now_iso(),
+            "note": note,
+        }
+        doc = self.trust.sign(self.person.id, doc)
+        self.cabinet.send(self.component, reviewer_id, "review_grant", doc, connected=True)
+        return doc
+
     def submit_self_edit(
         self,
         *,

@@ -7,6 +7,15 @@ from .audit import AuditLog
 from .authz import Authorizer, digest_package_core
 from .cabinet import TrustedCabinet
 from .common import now_iso, parse_iso, read_json, write_json_atomic
+from .evidence import (
+    CONCLUSION_LANDED,
+    CONCLUSION_PENDING,
+    CONCLUSION_REJECTED,
+    build_checkpoint,
+    build_evidence_record,
+    canonical_digest,
+    text_digest,
+)
 from .trust import LocalTrust
 
 
@@ -70,6 +79,10 @@ class Library:
                 "owner_name": owner_name,
                 "chapters": chapter_state,
             },
+            "baseline": {
+                "rev_id": "rev-0000",
+                "chapters": {chapter["id"]: chapter["text"] for chapter in chapters},
+            },
             "revisions": [
                 {
                     "rev_id": "rev-0000",
@@ -89,9 +102,15 @@ class Library:
             "known_mandates": [],
             "revocations": [],
             "used_receipt_ids": [],
+            "evidence": [],
+            "checkpoints": [],
+            "sync_days": [],
+            "shipped_evidence_ids": [],
             "next_rev_no": 1,
             "next_receipt_no": 1,
             "next_merge_no": 1,
+            "next_evidence_no": 1,
+            "next_checkpoint_no": 1,
             "station_link": "connected",
         }
         write_json_atomic(path, state)
@@ -113,6 +132,160 @@ class Library:
             ),
         )
         self.save()
+
+    def _issue_evidence(
+        self,
+        submission: dict[str, Any],
+        outcome: dict[str, Any],
+        *,
+        conclusion: str,
+        package: dict[str, Any] | None,
+        revision: dict[str, Any] | None = None,
+        merge_id: str | None = None,
+        reason_codes: list[str] | None = None,
+        proposed_by: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Mint a signed evidence record for one actual decision.
+
+        Landed records carry the before/after digests and the (now public)
+        replacements; pending records carry only a digest of the proposed
+        change so that unpublished text never leaves the library.
+        """
+        seq = self.state["next_evidence_no"]
+        self.state["next_evidence_no"] += 1
+        chapter = self.state["book"]["chapters"].get(submission.get("chapter_id"), {})
+
+        before_after = None
+        if conclusion == CONCLUSION_LANDED and revision is not None:
+            before_after = {
+                "text_before_sha256": text_digest(revision.get("text_before", "")),
+                "text_after_sha256": text_digest(revision.get("text_after", "")),
+                "replacements": revision.get("replacements", []),
+            }
+        elif conclusion == CONCLUSION_PENDING:
+            before_after = {
+                "text_before_sha256": text_digest(chapter.get("text", "")),
+                "proposed_digest": canonical_digest((package or {}).get("replacements", [])),
+                "head_unchanged": True,
+            }
+
+        previous = self.state["evidence"][-1] if self.state["evidence"] else None
+        record = build_evidence_record(
+            self.trust,
+            seq=seq,
+            book_id=self.state["book"]["id"],
+            receipt_id=submission["receipt_id"],
+            package_id=submission.get("package_id"),
+            cabinet_envelope_id=submission.get("cabinet_envelope_id"),
+            chapter_id=submission.get("chapter_id", ""),
+            conclusion=conclusion,
+            mode=(revision or {}).get("mode") or submission.get("mode"),
+            base_rev_id=(revision or {}).get("base_rev_id") or submission.get("base_rev_id"),
+            head_rev_id=(revision or {}).get("rev_id") or chapter.get("head_rev_id"),
+            represented_author=outcome.get("represented_author"),
+            actual_operator=outcome.get("actual_operator")
+            or {
+                "id": submission.get("operator_id"),
+                "name": submission.get("operator_name"),
+            },
+            delegation={
+                "chain": outcome.get("chain", []),
+                "basis": outcome.get("basis", []),
+                "allowed_actions": outcome.get("allowed_actions", []),
+            },
+            reason_code=submission.get("reason_code") or outcome.get("code")
+            if conclusion == CONCLUSION_REJECTED
+            else None,
+            reason=submission.get("reason") or outcome.get("reason")
+            if conclusion == CONCLUSION_REJECTED
+            else None,
+            merge_id=merge_id,
+            reason_codes=reason_codes,
+            station_receipt_id=(package or {}).get("hosted_receipt", {}).get("id"),
+            before_after=before_after,
+            proposed_by=proposed_by,
+            prev_digest=canonical_digest(previous) if previous else None,
+        )
+        self.state["evidence"].append(record)
+        self.audit.record(
+            "library",
+            "evidence_issued",
+            evidence_id=record["id"],
+            receipt_id=record["receipt_id"],
+            conclusion=conclusion,
+            chapter_id=record["chapter_id"],
+        )
+        return record
+
+    def publish_baseline(self, cabinet: TrustedCabinet, reviewer: str = "review_desk") -> dict[str, Any]:
+        """Send the signed original-baseline manifest to the review desk."""
+        baseline = self.state["baseline"]
+        chapters = []
+        for cid, text in baseline["chapters"].items():
+            chapter = self.state["book"]["chapters"][cid]
+            chapters.append({
+                "id": cid,
+                "title": chapter["title"],
+                "text": text,
+                "text_sha256": text_digest(text),
+            })
+        manifest = {
+            "kind": "baseline_manifest",
+            "id": f"baseline-{self.state['book']['id']}",
+            "book_id": self.state["book"]["id"],
+            "title": self.state["book"]["title"],
+            "owner_id": self.state["book"]["owner_id"],
+            "owner_name": self.state["book"]["owner_name"],
+            "base_rev_id": baseline["rev_id"],
+            "chapters": chapters,
+            "issued_at": now_iso(),
+        }
+        manifest = self.trust.sign("library", manifest)
+        cabinet.send("library", reviewer, "baseline_manifest", manifest, connected=True)
+        self.audit.record("library", "baseline_published", reviewer=reviewer)
+        return manifest
+
+    def offer_sync(
+        self,
+        day: str,
+        cabinet: TrustedCabinet,
+        reviewer: str = "review_desk",
+    ) -> dict[str, Any]:
+        """Offer the external review desk its one sync opportunity for ``day``.
+
+        Every evidence record issued since the last offer is shipped as an
+        individually verifiable partial proof, followed by one cumulative
+        checkpoint.  Evidence issued after this offer only travels with the
+        next day's offer.
+        """
+        if day in self.state["sync_days"]:
+            raise ValueError(f"书库每天只给复核台一次同步机会，{day} 已经提供过")
+        unsent = [
+            e for e in self.state["evidence"]
+            if e["id"] not in self.state["shipped_evidence_ids"]
+        ]
+        for record in unsent:
+            cabinet.send("library", reviewer, "collation_evidence", record, connected=True)
+            self.state["shipped_evidence_ids"].append(record["id"])
+        checkpoint = build_checkpoint(self.trust, self.state, day=day)
+        self.state["next_checkpoint_no"] += 1
+        self.state["checkpoints"].append(checkpoint)
+        cabinet.send("library", reviewer, "review_checkpoint", checkpoint, connected=True)
+        self.state["sync_days"].append(day)
+        self.audit.record(
+            "library",
+            "sync_offered",
+            day=day,
+            reviewer=reviewer,
+            evidence_sent=[e["id"] for e in unsent],
+            checkpoint_id=checkpoint["id"],
+        )
+        self.save()
+        return {
+            "day": day,
+            "evidence_sent": [e["id"] for e in unsent],
+            "checkpoint_id": checkpoint["id"],
+        }
 
     def register_mandate(self, mandate: dict[str, Any]) -> dict[str, Any]:
         if not self.trust.verify(mandate):
@@ -254,6 +427,28 @@ class Library:
         pending["status"] = "merged"
         pending["merged_rev_id"] = rev_id
         pending["merged_at"] = now_iso()
+        self._issue_evidence(
+            {
+                "receipt_id": pending["receipt_id"],
+                "package_id": package.get("id"),
+                "cabinet_envelope_id": None,
+                "chapter_id": chapter_id,
+                "base_rev_id": pending.get("base_rev_id"),
+                "mode": package.get("mode"),
+                "operator_id": original_operator.get("id"),
+                "operator_name": original_operator.get("name"),
+            },
+            {
+                **pending.get("authorization", {}),
+                "represented_author": {"id": resolver_id, "name": resolver_name},
+                "actual_operator": {"id": resolver_id, "name": resolver_name},
+            },
+            conclusion=CONCLUSION_LANDED,
+            package=package,
+            revision=revision,
+            merge_id=merge_id,
+            proposed_by=original_operator,
+        )
         self.audit.record(
             resolver_id,
             "pending_merge_resolved",
@@ -300,6 +495,10 @@ class Library:
             submission["reason_code"] = outcome.code
             submission["reason"] = outcome.reason
             self.state["submissions"].append(submission)
+            self._issue_evidence(
+                submission, outcome.to_dict(),
+                conclusion=CONCLUSION_REJECTED, package=package,
+            )
             self.audit.record(
                 "library",
                 "revision_rejected",
@@ -356,6 +555,11 @@ class Library:
             submission["merge_id"] = merge_id
             submission["reason_codes"] = reasons
             self.state["submissions"].append(submission)
+            self._issue_evidence(
+                submission, outcome.to_dict(),
+                conclusion=CONCLUSION_PENDING, package=package,
+                merge_id=merge_id, reason_codes=reasons,
+            )
             self.audit.record(
                 "library",
                 "revision_pending_merge",
@@ -383,6 +587,10 @@ class Library:
             submission["reason_code"] = "text_conflict"
             submission["reason"] = str(exc)
             self.state["submissions"].append(submission)
+            self._issue_evidence(
+                submission, outcome.to_dict(),
+                conclusion=CONCLUSION_REJECTED, package=package,
+            )
             self.audit.record("library", "text_conflict", receipt_id=receipt_id, error=str(exc))
             self.save()
             return {"accepted": False, "status": "rejected", "reason": str(exc), "receipt": submission}
@@ -420,6 +628,10 @@ class Library:
         submission["status"] = "landed"
         submission["rev_id"] = rev_id
         self.state["submissions"].append(submission)
+        self._issue_evidence(
+            submission, outcome.to_dict(),
+            conclusion=CONCLUSION_LANDED, package=package, revision=revision,
+        )
         self.audit.record(
             "library",
             "revision_landed",

@@ -412,6 +412,134 @@ def run_hosted_case(root: str | Path) -> dict[str, Any]:
     }
 
 
+def run_review_scenario(root: str | Path) -> dict[str, Any]:
+    """The external review desk proves what actually landed, across days.
+
+    Day 1 morning shift: a delegated ch1 fix lands; the editor advances ch2;
+    the station seals a hosted receipt for ch2 (the early-shift receipt) but
+    the library only pends it.  The library offers one sync for day 1.
+    Day 2: the author resolves the pending merge, so ch2's effectiveness
+    judgment arrives with the next day's sync.  Finally the author narrows
+    the review scope to the adjacent chapter while adoption stays unchanged.
+    """
+    env = DeskEnvironment(root)
+    mandate, task_pass = setup_mandate_and_pass(env)
+
+    # The review desk is stood up as a separate post: signed baseline plus a
+    # scoped, time-boxed grant from the author.
+    env.library.publish_baseline(env.cabinet)
+    grant_v1 = env.author_desk.grant_review(
+        book_id=BOOK_ID,
+        chapter_ids=["ch1", "ch2"],
+        retention_days=30,
+        note="授权复核台核对两章，留档三十天",
+    )
+    env.review_desk.sync()
+
+    # Morning shift: the proofreader's delegated ch1 fix actually lands.
+    env.terminal.submit_portable(
+        mandate=mandate,
+        task_pass=task_pass,
+        book_id=BOOK_ID,
+        chapter_id="ch1",
+        base_rev_id="rev-0000",
+        replacements=[{"old": "人声顶沸", "new": "人声鼎沸"}],
+        summary="早班代办订正第一章错别字",
+    )
+    env.deliver_to_library()
+
+    # The editor locks ch2 for another proof cycle and lands his own edit.
+    env.library.lock_chapter(
+        "ch2",
+        holder_id=env.station.person.id,
+        holder_name=env.station.person.name,
+        cycle_id="second-proof-ch2",
+        cycle_name="二校",
+        station_id=env.station.station_id,
+    )
+    env.station.submit_self_edit(
+        mandate=mandate,
+        book_id=BOOK_ID,
+        chapter_id="ch2",
+        base_rev_id="rev-0000",
+        replacements=[{"old": "鞋尖还是湿了", "new": "衣角却先湿了"}],
+        summary="责编先落二校润色",
+        library_connected=True,
+    )
+    env.deliver_to_library()
+
+    # The early-shift receipt: the station seals a hosted receipt for the
+    # proofreader's ch2 request — but the library only pends it (stale base
+    # plus another proof cycle's lock).  A receipt is not effectiveness.
+    env.terminal.request_hosted(
+        book_id=BOOK_ID,
+        chapter_id="ch2",
+        base_rev_id="rev-0000",
+        replacements=[{"old": "雨落进青石板的缝里", "new": "雨落进青石板的缝隙里"}],
+        summary="早班托管申请：第二章补“隙”字",
+        library_connected=True,
+    )
+    env.sync_station()
+    env.deliver_to_library()
+
+    # One sync opportunity per day, offered by the library side.
+    offer_day1 = env.library.offer_sync("2026-12-07", env.cabinet)
+    env.review_desk.sync()
+    day1_view = env.review_desk.view_text()
+    day1_missing = env.review_desk.missing_text()
+
+    # Next day: the author resolves the pending merge; ch2's effectiveness
+    # judgment only now exists and only travels with day 2's sync.
+    env2 = env.restart()
+    merged = env2.library.merge_pending(
+        "merge-001",
+        resolver_id="alin",
+        resolver_name="林岚",
+    )
+    offer_day2 = env2.library.offer_sync("2026-12-08", env2.cabinet)
+    env2.review_desk.sync()
+    day2_view = env2.review_desk.view_text()
+    day2_missing = env2.review_desk.missing_text()
+    reopen = env2.review_desk.reopen_revision("rev-0001")
+
+    # Adoption is unchanged, but the author narrows the review scope to the
+    # adjacent chapter: the conclusions the desk may draw change too.
+    grant_v2 = env2.author_desk.grant_review(
+        book_id=BOOK_ID,
+        chapter_ids=["ch2"],
+        retention_days=30,
+        note="复核范围收窄到相邻章：仅第二章",
+        version=2,
+        supersedes=grant_v1["id"],
+    )
+    env2.review_desk.sync()
+    narrowed_view = env2.review_desk.view_text()
+    narrowed_reopen = env2.review_desk.reopen_revision("rev-0001")
+
+    # Across a restart, previously received facts still verify.
+    env3 = env2.restart()
+    verify_after_restart = env3.review_desk.verify_all()
+    history = env3.review_desk.history_text()
+
+    return {
+        "state_dir": str(env.root),
+        "grant_v1": grant_v1,
+        "grant_v2": grant_v2,
+        "offer_day1": offer_day1,
+        "offer_day2": offer_day2,
+        "day1_view": day1_view,
+        "day1_missing": day1_missing,
+        "day2_view": day2_view,
+        "day2_missing": day2_missing,
+        "merged_rev_id": merged["rev_id"],
+        "reopen": reopen,
+        "narrowed_view": narrowed_view,
+        "narrowed_reopen": narrowed_reopen,
+        "verify_after_restart": verify_after_restart,
+        "history": history,
+    }
+
+
 def run_all_scenarios(base_dir: str | Path) -> dict[str, Any]:
     base = Path(base_dir)
     main = run_main_story(base / "main")

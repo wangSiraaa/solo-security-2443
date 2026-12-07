@@ -1,4 +1,9 @@
-"""A hosted correction attributes the real operator after restart."""
+"""A hosted correction attributes the real operator after restart.
+
+Also routes the landing through the review-desk evidence path: the signed
+evidence and the desk's independently kept archive still verify after a
+restart (跨重启署名).
+"""
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -29,7 +34,24 @@ def check():
         assert revision["mode"] == "hosted_station"
         assert revision["actual_operator"]["id"] == desk.terminal.person.id
 
+        # The library's signed evidence reaches the external review desk.
+        desk.library.publish_baseline(desk.cabinet)
+        desk.author_desk.grant_review(book_id=BOOK_ID, chapter_ids=["ch1"])
+        desk.library.offer_sync("2026-12-07", desk.cabinet)
+
+        # Cross-restart: a fresh environment and desk read only their files.
+        review = desk.restart().review_desk
+        review.sync()
+        verify = review.verify_all()
+        assert len(verify["evidence"]) == 1
+        check_, = verify["evidence"].values()
+        assert check_["signature"] and check_["replay"] == "ok"
+        view = review.view_text()
+        assert "陈墨" in view and "代办落稿" in view
+        assert "rcp-0001 → rev-0001（已落稿）" in view
+
 
 if __name__ == "__main__":
     check()
     print("The landed hosted revision retains its actual operator after restart.")
+    print("The signed evidence still verifies at the review desk after restart.")

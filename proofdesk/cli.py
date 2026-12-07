@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .actors import DELIVERY_DESIGNS
 from .environment import DeskEnvironment
-from .scenario import run_all_scenarios
+from .scenario import run_all_scenarios, run_review_scenario
 
 
 def format_demo(results: dict) -> str:
@@ -103,6 +103,119 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def format_review_demo(results: dict) -> str:
+    lines: list[str] = []
+    lines.append("外部复核台演示：同一条校录，复核端怎样证明它真的落稿过")
+    lines.append("=" * 72)
+    lines.append("")
+    lines.append("【第一天 2026-12-07：早班后书库给出当天唯一一次同步机会】")
+    lines.append(
+        f"  书库发出证据 {results['offer_day1']['evidence_sent']} "
+        f"+ 检查点 {results['offer_day1']['checkpoint_id']}"
+    )
+    lines.append(results["day1_view"])
+    lines.append("")
+    lines.append(results["day1_missing"])
+    lines.append("")
+    lines.append("【第二天 2026-12-08：另一章的生效判断隔日到达】")
+    lines.append(
+        f"  作者裁决待合并 → {results['merged_rev_id']}；"
+        f"书库发出证据 {results['offer_day2']['evidence_sent']} "
+        f"+ 检查点 {results['offer_day2']['checkpoint_id']}"
+    )
+    lines.append(results["day2_view"])
+    lines.append("")
+    lines.append(results["day2_missing"])
+    lines.append("")
+    reopen = results["reopen"]
+    lines.append("【旧版本重开核查】")
+    lines.append(
+        f"  rev-0001：{reopen['note']}；复核证据 {reopen['verified_evidence']}；"
+        f"重开正文：{reopen['text']}"
+    )
+    lines.append("")
+    lines.append("【真实采纳不变，授权范围收窄到相邻章 ch2】")
+    lines.append(results["narrowed_view"])
+    lines.append("")
+    narrowed = results["narrowed_reopen"]
+    lines.append(
+        f"  收窄后重开 rev-0001（ch1）：{narrowed['note']}"
+    )
+    lines.append("")
+    lines.append("【重启进程后：历史与签名现验】")
+    lines.append(results["history"])
+    verify = results["verify_after_restart"]
+    bad = [
+        evid for evid, check in verify["evidence"].items() if not check["signature"]
+    ]
+    lines.append(
+        f"  重启后复验：证据 {len(verify['evidence'])} 条签名"
+        f"{'全部有效' if not bad else f'失效 {bad}'}；"
+        f"检查点 {len(verify['checkpoints'])} 个；"
+        f"工作树头部 {verify['working_heads']}"
+    )
+    lines.append("")
+    lines.append(f"复核台独立档案（review-desk.json 与 review-tree/）在：{results['state_dir']}")
+    lines.append("可用以下命令在重启进程后继续复核：")
+    lines.append(f"  python -m proofdesk review view --state {results['state_dir']}")
+    lines.append(f"  python -m proofdesk review missing --state {results['state_dir']}")
+    lines.append(f"  python -m proofdesk review history --state {results['state_dir']}")
+    return "\n".join(lines)
+
+
+def cmd_review_demo(args: argparse.Namespace) -> int:
+    state = Path(args.state)
+    if args.fresh and state.exists():
+        shutil.rmtree(state)
+    results = run_review_scenario(state)
+    text = format_review_demo(results)
+    print(text)
+    report_path = state / "REVIEW-DEMO-REPORT.txt"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(text + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    env = DeskEnvironment(Path(args.state))
+    desk = env.review_desk
+    if args.action == "sync":
+        counts = desk.sync()
+        print(f"本次同步接收：{counts}")
+        return 0
+    if args.action == "view":
+        print(desk.view_text())
+        return 0
+    if args.action == "missing":
+        print(desk.missing_text())
+        return 0
+    if args.action == "history":
+        if args.reopen:
+            result = desk.reopen_revision(args.reopen)
+            if not result["ok"]:
+                print(f"重开失败：{result['reason']}")
+                return 1
+            print(result["note"])
+            print(f"  版本：{result['rev_id']}（{result['chapter_id']}）；复核证据：{result['verified_evidence']}")
+            if result["text"] is not None:
+                print(f"  重开正文：{result['text']}")
+            return 0
+        print(desk.history_text(receipt_id=args.receipt, chapter_id=args.chapter))
+        return 0
+    raise ValueError(args.action)
+
+
+def cmd_offer_sync(args: argparse.Namespace) -> int:
+    env = DeskEnvironment(Path(args.state))
+    try:
+        result = env.library.offer_sync(args.day, env.cabinet)
+    except ValueError as exc:
+        print(f"无法提供同步：{exc}")
+        return 1
+    print(f"书库已向复核台提供 {result['day']} 的同步：{result}")
+    return 0
+
+
 def cmd_designs(_args: argparse.Namespace) -> int:
     for mode, design in DELIVERY_DESIGNS.items():
         print(f"{mode}: {design['name']}")
@@ -131,6 +244,33 @@ def build_parser() -> argparse.ArgumentParser:
     report = sub.add_parser("report", help="reload persisted library and show revision report")
     report.add_argument("--state", required=True)
     report.set_defaults(func=cmd_report)
+
+    review_demo = sub.add_parser(
+        "review-demo",
+        help="run the external review-desk story across two daily syncs",
+    )
+    review_demo.add_argument("--state", default="review-state")
+    review_demo.add_argument("--fresh", action="store_true")
+    review_demo.set_defaults(func=cmd_review_demo)
+
+    review = sub.add_parser(
+        "review",
+        help="external review desk entry: view / missing / history / sync",
+    )
+    review.add_argument("action", choices=["view", "missing", "history", "sync"])
+    review.add_argument("--state", required=True)
+    review.add_argument("--receipt")
+    review.add_argument("--chapter")
+    review.add_argument("--reopen", help="reopen and re-verify an old landed revision")
+    review.set_defaults(func=cmd_review)
+
+    offer = sub.add_parser(
+        "offer-sync",
+        help="library offers the review desk its one sync opportunity for a day",
+    )
+    offer.add_argument("--state", required=True)
+    offer.add_argument("--day", required=True)
+    offer.set_defaults(func=cmd_offer_sync)
 
     designs = sub.add_parser("designs", help="explain the two author-selectable delivery designs")
     designs.set_defaults(func=cmd_designs)

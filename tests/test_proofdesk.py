@@ -12,6 +12,7 @@ from proofdesk.scenario import (
     run_locally_known_revocation_case,
     run_main_story,
     run_portable_order_case,
+    run_review_scenario,
     setup_mandate_and_pass,
 )
 
@@ -318,6 +319,134 @@ class AuthorizationEdgeTests(unittest.TestCase):
                     mandate=removed,
                     chapter_ids=["ch1"],
                 )
+
+
+class ReviewDeskTests(unittest.TestCase):
+    def test_view_identifies_delegated_landed_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_review_scenario(Path(tmp) / "review")
+            view = result["day1_view"]
+            self.assertIn("rev-0001", view)
+            self.assertIn("陈墨", view)
+            self.assertIn("代办落稿", view)
+            self.assertIn("rcp-0001 → rev-0001（已落稿）", view)
+            # The editor acting under his own mandate is not an agent submission.
+            editor_block = view.split("rev-0002 ch2")[1].split("前后关系")[0]
+            self.assertNotIn("代办落稿", editor_block)
+
+    def test_pending_merge_is_not_landed_and_text_not_leaked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_review_scenario(Path(tmp) / "review")
+            view = result["day1_view"]
+            self.assertIn("merge-001", view)
+            self.assertIn("rcp-0003 → merge-001（仍待合并，未生效）", view)
+            # A hosted acceptance receipt is not effectiveness.
+            self.assertIn("仅表示受理，不等于改版生效", view)
+            # Unpublished proposed text must not leak into the review output.
+            self.assertNotIn("缝隙里", view)
+            self.assertNotIn("走过灯市", view)
+
+    def test_daily_sync_delayed_judgment_then_landed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_review_scenario(Path(tmp) / "review")
+            self.assertIn("延迟判断", result["day1_missing"])
+            self.assertIn("merge-001", result["day1_missing"])
+            day2 = result["day2_view"]
+            self.assertIn("rev-0003", day2)
+            self.assertIn("rcp-0003 → rev-0003（已落稿，经待合并 merge-001）", day2)
+            self.assertIn("原建议人 陈墨，由 林岚 裁决落稿", day2)
+            self.assertIn("无缺项、无延迟判断", result["day2_missing"])
+            # Once landed, the formerly unpublished text is the public text.
+            self.assertIn("缝隙里", day2)
+
+    def test_scope_narrowing_changes_conclusions_without_changing_adoption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_review_scenario(Path(tmp) / "review")
+            narrowed = result["narrowed_view"]
+            self.assertIn("授权章节范围：ch2", narrowed)
+            self.assertNotIn("rev-0001", narrowed)
+            self.assertNotIn("鼎沸", narrowed)
+            self.assertIn("超出当前授权范围", narrowed)
+            reopen = result["narrowed_reopen"]
+            self.assertTrue(reopen["ok"])
+            self.assertFalse(reopen["in_scope"])
+            self.assertIsNone(reopen["text"])
+            self.assertIn("超出当前复核范围", result["history"])
+
+    def test_cross_restart_signatures_and_reopen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_review_scenario(Path(tmp) / "review")
+            verify = result["verify_after_restart"]
+            self.assertEqual(len(verify["evidence"]), 4)
+            for check in verify["evidence"].values():
+                self.assertTrue(check["signature"])
+            for ok in verify["checkpoints"].values():
+                self.assertTrue(ok)
+            self.assertEqual(verify["missing_evidence"], [])
+            self.assertEqual(verify["seq_gaps"], [])
+            self.assertEqual(verify["working_heads"]["ch2"], "rev-0003")
+            reopen = result["reopen"]
+            self.assertTrue(reopen["ok"])
+            self.assertIn("人声鼎沸", reopen["text"])
+            self.assertEqual(reopen["verified_evidence"], ["evi-0001"])
+
+    def test_missing_evidence_gap_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = DeskEnvironment(Path(tmp))
+            mandate, task_pass = setup_mandate_and_pass(env)
+            env.library.publish_baseline(env.cabinet)
+            env.author_desk.grant_review(book_id=BOOK_ID, chapter_ids=["ch1"])
+            env.terminal.submit_portable(
+                mandate=mandate,
+                task_pass=task_pass,
+                book_id=BOOK_ID,
+                chapter_id="ch1",
+                base_rev_id="rev-0000",
+                replacements=[{"old": "人声顶沸", "new": "人声鼎沸"}],
+                summary="第一笔落稿",
+            )
+            env.deliver_to_library()
+            head = env.library.state["book"]["chapters"]["ch1"]["head_rev_id"]
+            env.terminal.submit_portable(
+                mandate=mandate,
+                task_pass=task_pass,
+                book_id=BOOK_ID,
+                chapter_id="ch1",
+                base_rev_id=head,
+                replacements=[{"old": "穿过灯市", "new": "走过灯市"}],
+                summary="第二笔落稿",
+            )
+            env.deliver_to_library()
+            env.library.offer_sync("2026-12-07", env.cabinet)
+
+            # Lose one evidence envelope in transit before the desk syncs.
+            inbox = env.cabinet.root / "review_desk" / "inbox"
+            victim = None
+            import json
+
+            for path in inbox.glob("*.json"):
+                body = json.loads(path.read_text(encoding="utf-8")).get("body", {})
+                if body.get("kind") == "collation_evidence" and body.get("id") == "evi-0001":
+                    victim = path
+            self.assertIsNotNone(victim)
+            victim.unlink()
+            env.review_desk.sync()
+
+            missing = env.review_desk.missing_text()
+            self.assertIn("覆盖欠缺", missing)
+            self.assertIn("evi-0001", missing)
+            # The desk must not claim the lost change landed.
+            view = env.review_desk.view_text()
+            self.assertNotIn("rev-0001 ch1 ← 回执 rcp-0001（证据 evi-0001，重放✓）", view)
+
+    def test_sync_is_offered_once_per_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = DeskEnvironment(Path(tmp))
+            setup_mandate_and_pass(env)
+            env.library.offer_sync("2026-12-07", env.cabinet)
+            with self.assertRaises(ValueError):
+                env.library.offer_sync("2026-12-07", env.cabinet)
+            env.library.offer_sync("2026-12-08", env.cabinet)
 
 
 if __name__ == "__main__":

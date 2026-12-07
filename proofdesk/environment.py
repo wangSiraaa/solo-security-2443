@@ -6,6 +6,7 @@ from .actors import AuthorDesk, EditorStation, Person, ProofTerminal
 from .audit import AuditLog
 from .cabinet import TrustedCabinet
 from .library import Library
+from .reviewdesk import ReviewDesk
 from .trust import LocalTrust
 
 AUTHOR = Person("alin", "林岚", "作者")
@@ -73,6 +74,12 @@ class DeskEnvironment:
             person=PROOFREADER,
             trust=self.trust,
             cabinet=self.cabinet,
+        )
+        self.review_desk = ReviewDesk(
+            self.root,
+            trust=self.trust,
+            cabinet=self.cabinet,
+            audit=self.audit,
         )
 
     def restart(self) -> "DeskEnvironment":
